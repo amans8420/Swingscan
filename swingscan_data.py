@@ -30,6 +30,10 @@ SECTOR_IDX = {"Financial Services": "nifty financial services", "Information Tec
               "Fast Moving Consumer Goods": "nifty fmcg", "Metals & Mining": "nifty metal", "Realty": "nifty realty",
               "Oil Gas & Consumable Fuels": "nifty oil & gas", "Power": "nifty energy",
               "Consumer Durables": "nifty consumer durables", "Construction": "nifty infrastructure"}
+TIERS = [("A", {}), ("B", dict(min_deliv=50, rev=20, eps=50, no_ath_profit=True, zone=15)),
+         ("C", dict(min_deliv=40, min_vol=50000, rev=10, eps=25, no_ath_profit=True, zone=25))]
+TIER_DESC = {"A": "Tier A: strict, all your rules", "B": "Tier B: relaxed (delivery 50%+, revenue +20%, EPS +50%, zone 15%, record profit not required)",
+             "C": "Tier C: wide watchlist (delivery 40%+, volume 50k+, revenue +10%, EPS +25%, zone 25%)"}
 MCAP_PROXY = {"Large": 100000, "Mid": 30000, "Small": 10000, "Micro": 2000}
 CAP_NAME = {v: k for k, v in MCAP_PROXY.items()}
 # keyword (matched in Yahoo industry + sector + company name) -> theme, scheme. Examples only: verify each company's real exposure.
@@ -224,10 +228,12 @@ def weekly(df, a, mkt_up):
     return d.sort_values(["ready", "score"], ascending=False)
 
 
-def report(w, path, mkt_up, last, a):
+def report(w, path, mkt_up, last, a, fnote=""):
     e = html.escape
-    rows = ""
+    rows, prev = "", None
     for r in w.itertuples():
+        if r.tier != prev:
+            rows += f'<tr><td class="l" colspan="16"><b>{e(TIER_DESC[r.tier])}</b></td></tr>'; prev = r.tier
         flags = " ".join(f for f, ok in (("TURNAROUND", r.turnaround), ("RECORD PROFIT", r.athProfit), ("READY", r.ready)) if ok)
         cr = lambda x: "n/a" if x != x else f"{x / 1e7:,.1f}"
         rows += (f"<tr><td><b>{e(r.sym)}</b><br><span class=mu>{e(str(r.name))[:28]}</span></td><td>{e(CAP_NAME.get(r.mcap, ''))}</td>"
@@ -242,8 +248,8 @@ def report(w, path, mkt_up, last, a):
 .w{{overflow-x:auto}}table{{border-collapse:collapse;font-size:12px;white-space:nowrap}}th,td{{padding:5px 7px;border-bottom:1px solid #dfe3e8;text-align:right}}
 td:first-child,th:first-child,.l{{text-align:left}}.mu{{color:#5d6673;font-size:11px}}.c{{background:#fff;border:1px solid #dfe3e8;border-radius:8px;padding:8px;margin:8px 0}}
 @media(prefers-color-scheme:dark){{body{{background:#07090d;color:#e8ecf1}}.c{{background:#10151c;border-color:#222b36}}th,td{{border-color:#222b36}}}}</style></head><body>
-<h2>SwingScan weekly list</h2><div class=mu>Data as of {last:%d %b %Y} | {len(w)} stocks | Market trend (Nifty above 50 &amp; 200 DMA): <b>{'UP' if mkt_up else 'NOT UP'}</b></div>
-<div class=c>Filters: mid/small/micro caps; 5-day avg volume ≥ {a.min_vol:,}; 5-day avg delivery ≥ {a.min_deliv}%; revenue YoY ≥ {a.rev}%; EPS YoY ≥ {a.eps}% or loss-to-profit turnaround{'' if a.no_ath_profit else '; latest quarter profit is the highest of the quarters available'}.
+<h2>SwingScan weekly list</h2><div class=mu>Data as of {last:%d %b %Y} | {len(w)} stocks | {fnote} | Market trend (Nifty above 50 &amp; 200 DMA): <b>{'UP' if mkt_up else 'NOT UP'}</b></div>
+<div class=c>Tier A filters (B and C are looser, see the section headings): mid/small/micro caps; 5-day avg volume ≥ {a.min_vol:,}; 5-day avg delivery ≥ {a.min_deliv}%; revenue YoY ≥ {a.rev}%; EPS YoY ≥ {a.eps}% or loss-to-profit turnaround{'' if a.no_ath_profit else '; latest quarter profit is the highest of the quarters available'}.
 READY = full Minervini Trend Template and within {a.zone}% of 52-week and all-time high. Buy above = 52-week high pivot; stop = {a.stop}% below it (adjust to your own rules).
 Enter only on a breakout with volume at least 1.5x average, and only if the market trend is up.</div>
 <div class=w><table><tr>{th}</tr>{rows}</table></div>
@@ -347,10 +353,16 @@ def main():
             if n % 20 == 0:
                 json.dump(fc, open(fp, "w")); print(f"  {n}/{len(cand)}")
         json.dump(fc, open(fp, "w"))
-        w = weekly(df, a, mkt_up)
+        parts = []
+        for tn, ov in TIERS:
+            t = weekly(df, argparse.Namespace(**{**vars(a), **ov}), mkt_up); t["tier"] = tn; parts.append(t)
+            print(f"  Tier {tn}: {len(t)} stocks")
+        w = pd.concat(parts).drop_duplicates("sym", keep="first")
+        got = int(((df.industry != "") | df.niQ.notna()).sum())
+        fnote = f"fundamentals found for {got} of {len(cand)} candidates"
         w.to_csv(os.path.join(a.outdir, "weekly_list.csv"), index=False)
-        report(w, os.path.join(a.outdir, "weekly_report.html"), mkt_up, last, a)
-        print(f"Weekly list: {len(w)} stocks ({int(w.ready.sum())} READY) -> weekly_list.csv, weekly_report.html")
+        report(w, os.path.join(a.outdir, "weekly_report.html"), mkt_up, last, a, fnote)
+        print(f"Weekly list: {len(w)} stocks ({int(w.ready.sum())} READY); {fnote}")
     else:
         print("Skipped fundamentals: no weekly list; growth/ROE are 0 in the CSV.")
 
