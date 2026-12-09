@@ -1,0 +1,363 @@
+#!/usr/bin/env python3
+"""
+SwingScan data builder + weekly list
+------------------------------------
+Run: python swingscan_data.py            (add --no-fund for a quick run without fundamentals)
+Writes (in --outdir, default this folder):
+  swingscan.csv      full table for the SwingScan page (Data tab)
+  weekly_list.csv    this week's shortlist: fundamental turnaround / record-profit mid, small and micro caps
+  weekly_report.html same shortlist as a phone-friendly page with buy trigger and stop level
+Editable files created next to the script:
+  themes.csv         keyword -> theme / government scheme tags (edit it, add your own lines)
+  holdings.csv       optional: sym,instChg (change in FII+DII+MF holding % vs last quarter)
+
+Data: NSE archives (prices, delivery %, index closes, F&O open interest, Nifty cap lists) and Yahoo Finance
+(quarterly results, ROE, industry, all-time high). Prices are not split/bonus adjusted. Educational tool only.
+Setup: pip install pandas numpy requests yfinance
+"""
+import argparse, datetime as dt, html, io, json, os, sys, time, zipfile
+import numpy as np, pandas as pd, requests
+
+CACHE = "cache"; os.makedirs(CACHE, exist_ok=True)
+ARCH = "https://nsearchives.nseindia.com"
+S = requests.Session()
+S.headers.update({"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36",
+                  "Accept": "*/*", "Accept-Language": "en-US,en;q=0.9"})
+COLS = ("sym,sector,mcap,ltp,h52,ath,vol,deliv,rsN,rsS,revQ,revY,epsQ,epsY,pattern,volx,candle,fno,pchg,oichg,turn,"
+        "sma50,sma150,sma200,sma200ago,low52,rsr,epsA,roe,instChg").split(",")
+SECTOR_IDX = {"Financial Services": "nifty financial services", "Information Technology": "nifty it",
+              "Healthcare": "nifty healthcare index", "Automobile and Auto Components": "nifty auto",
+              "Fast Moving Consumer Goods": "nifty fmcg", "Metals & Mining": "nifty metal", "Realty": "nifty realty",
+              "Oil Gas & Consumable Fuels": "nifty oil & gas", "Power": "nifty energy",
+              "Consumer Durables": "nifty consumer durables", "Construction": "nifty infrastructure"}
+MCAP_PROXY = {"Large": 100000, "Mid": 30000, "Small": 10000, "Micro": 2000}
+CAP_NAME = {v: k for k, v in MCAP_PROXY.items()}
+# keyword (matched in Yahoo industry + sector + company name) -> theme, scheme. Examples only: verify each company's real exposure.
+THEMES = [("defense", "Defence", "Defence indigenisation / iDEX"), ("defence", "Defence", "Defence indigenisation / iDEX"),
+          ("aerospace", "Defence & aerospace", "Defence indigenisation / space reforms"),
+          ("solar", "Renewable energy", "PLI solar modules / PM Surya Ghar"),
+          ("renewable", "Renewable energy", "National Green Hydrogen Mission / RE capex"),
+          ("wind energy", "Renewable energy", "RE capex"), ("semiconductor", "Electronics", "India Semiconductor Mission / PLI"),
+          ("electronic", "Electronics & EMS", "PLI electronics / component scheme"),
+          ("electrical equipment", "Power & electricals", "RDSS / transmission capex"),
+          ("railroad", "Railways", "Rail capex / Kavach / Vande Bharat"), ("railway", "Railways", "Rail capex / Kavach"),
+          ("engineering & construction", "Infrastructure", "PM Gati Shakti / National Infrastructure Pipeline"),
+          ("infrastructure", "Infrastructure", "PM Gati Shakti"),
+          ("shipbuilding", "Shipbuilding", "Maritime Amrit Kaal / shipbuilding assistance"),
+          ("auto parts", "Auto & EV components", "PLI auto / PM E-DRIVE"),
+          ("drug manufacturers", "Pharma", "PLI pharma / bulk drug parks"), ("biotech", "Biotech", "BioE3 policy"),
+          ("specialty chemicals", "Specialty chemicals", "PLI / China+1"), ("textile", "Textiles", "PM MITRA / PLI textiles"),
+          ("apparel", "Textiles", "PM MITRA / PLI textiles"), ("real estate", "Housing", "PMAY / affordable housing"),
+          ("packaged foods", "Food processing", "PLI food processing"), ("agricultural", "Agri inputs", "Agri infra fund"),
+          ("medical", "Medical devices", "PLI medical devices"), ("communication equipment", "Telecom equipment", "PLI telecom")]
+
+
+def get(url, tries=3):
+    for i in range(tries):
+        try:
+            r = S.get(url, timeout=30)
+            if r.status_code == 200:
+                return r.content
+            if r.status_code in (403, 429):
+                time.sleep(2 * (i + 1)); continue
+            return None
+        except requests.RequestException:
+            time.sleep(2)
+    return None
+
+
+def load_day(d):
+    f = f"{CACHE}/day_{d:%Y%m%d}.pkl"
+    if os.path.exists(f):
+        return pd.read_pickle(f)
+    raw = get(f"{ARCH}/products/content/sec_bhavdata_full_{d:%d%m%Y}.csv")
+    if raw is None:
+        return None
+    b = pd.read_csv(io.BytesIO(raw), skipinitialspace=True)
+    b.columns = [c.strip() for c in b.columns]
+    b = b[b["SERIES"].astype(str).str.strip() == "EQ"]
+    b = b[["SYMBOL", "PREV_CLOSE", "OPEN_PRICE", "HIGH_PRICE", "LOW_PRICE", "CLOSE_PRICE",
+           "TTL_TRD_QNTY", "TURNOVER_LACS", "DELIV_PER"]].copy()
+    b["SYMBOL"] = b["SYMBOL"].astype(str).str.strip()
+    for c in b.columns[1:]:
+        b[c] = pd.to_numeric(b[c], errors="coerce")
+    b["date"] = pd.Timestamp(d)
+    idx = None
+    ir = get(f"{ARCH}/content/indices/ind_close_all_{d:%d%m%Y}.csv")
+    if ir:
+        i = pd.read_csv(io.BytesIO(ir)); i.columns = [c.strip() for c in i.columns]
+        i = i[["Index Name", "Closing Index Value"]].copy()
+        i["Index Name"] = i["Index Name"].astype(str).str.strip().str.lower()
+        i["Closing Index Value"] = pd.to_numeric(i["Closing Index Value"], errors="coerce")
+        i["date"] = pd.Timestamp(d); idx = i
+    pd.to_pickle((b, idx), f)
+    time.sleep(0.3)
+    return b, idx
+
+
+def collect(n):
+    days, d, today = [], dt.date.today(), dt.date.today()
+    while len(days) < n and (today - d).days < n * 1.6 + 15:
+        if d.weekday() < 5:
+            r = load_day(d)
+            if r:
+                days.append(r)
+                if len(days) % 25 == 0:
+                    print(f"  {len(days)}/{n} trading days loaded...")
+        d -= dt.timedelta(1)
+    return days[::-1]
+
+
+def index_list(name):
+    raw = get(f"{ARCH}/content/indices/{name}")
+    if not raw:
+        print(f"  warning: could not download {name}"); return pd.DataFrame(columns=["Symbol", "Industry"])
+    df = pd.read_csv(io.BytesIO(raw)); df.columns = [c.strip() for c in df.columns]; return df
+
+
+def futures_oi(d):
+    raw = get(f"{ARCH}/content/fo/BhavCopy_NSE_FO_0_0_0_{d:%Y%m%d}_F_0000.csv.zip")
+    if not raw:
+        print("  warning: F&O bhavcopy not available; fno/oichg will be 0"); return pd.DataFrame()
+    z = zipfile.ZipFile(io.BytesIO(raw)); df = pd.read_csv(z.open(z.namelist()[0]))
+    df.columns = [c.strip() for c in df.columns]
+    df = df[df["FinInstrmTp"].astype(str).str.strip() == "STF"]
+    g = df.groupby(df["TckrSymb"].astype(str).str.strip())[["OpnIntrst", "ChngInOpnIntrst"]].sum()
+    g["oichg"] = g["ChngInOpnIntrst"] / (g["OpnIntrst"] - g["ChngInOpnIntrst"]).replace(0, np.nan) * 100
+    return g
+
+
+def pattern(c, h, l, v):
+    """Rough rules on the last 120 sessions. Returns VCP / CupHandle / RoundBottom / None."""
+    if len(c) < 120 or np.isnan(c).any() or np.isnan(h).any() or np.isnan(l).any():
+        return "None"
+    hi = h.max()
+    r = [(h[a:b].max() - l[a:b].min()) / h[a:b].max() for a, b in ((60, 80), (80, 100), (100, 120))]
+    if r[0] > r[1] > r[2] and r[2] <= 0.10 and v[-20:].mean() < v[-40:-20].mean() and c[-1] >= 0.92 * hi:
+        return "VCP"
+    pk = int(np.argmax(h[:60])); tr = pk + int(np.argmin(l[pk:])); depth = (h[pk] - l[tr]) / h[pk]
+    if 0.12 <= depth <= 0.35 and tr >= pk + 25 and tr <= 100 and c[-1] >= 0.9 * h[pk] \
+            and (h[-10:].max() - l[-10:].min()) / h[-10:].max() <= 0.07:
+        return "CupHandle"
+    t = int(np.argmin(l)); left = h[:max(t, 1)].max()
+    if 35 <= t <= 85 and (left - l[t]) / left >= 0.15 and c[-1] >= 0.88 * left:
+        return "RoundBottom"
+    return "None"
+
+
+def growth(s, i):
+    s = s.dropna()
+    return round(float((s.iloc[0] - s.iloc[i]) / abs(s.iloc[i]) * 100), 1) if len(s) > i and s.iloc[i] != 0 else 0.0
+
+
+def fundamentals(sym):
+    import yfinance as yf
+    nan = float("nan")
+    out = dict(revQ=0.0, revY=0.0, epsQ=0.0, epsY=0.0, epsA=0.0, roe=0.0, ath=nan, niQ=nan, niPrev=nan, niAgo=nan,
+               athProfit=0, turnaround=0, industry="", sector="", name="")
+    try:
+        t = yf.Ticker(sym + ".NS")
+        q = t.quarterly_income_stmt
+        if q is not None and not q.empty:
+            q = q[sorted(q.columns, reverse=True)]
+            if "Total Revenue" in q.index:
+                out["revQ"], out["revY"] = growth(q.loc["Total Revenue"], 1), growth(q.loc["Total Revenue"], 4)
+            if "Diluted EPS" in q.index:
+                out["epsQ"], out["epsY"] = growth(q.loc["Diluted EPS"], 1), growth(q.loc["Diluted EPS"], 4)
+            nrow = next((r for r in ("Net Income", "Net Income Common Stockholders") if r in q.index), None)
+            if nrow:
+                ni = q.loc[nrow].dropna()
+                if len(ni):
+                    out["niQ"] = float(ni.iloc[0])
+                    out["niPrev"] = float(ni.iloc[1]) if len(ni) > 1 else nan
+                    out["niAgo"] = float(ni.iloc[4]) if len(ni) > 4 else nan
+                    ago, prev = out["niAgo"], out["niPrev"]
+                    out["athProfit"] = int(len(ni) >= 4 and ni.iloc[0] > 0 and ni.iloc[0] >= ni.max())
+                    out["turnaround"] = int(ni.iloc[0] > 0 and ((ago == ago and ago <= 0) or (prev == prev and prev <= 0)
+                                                               or (ago == ago and ago > 0 and ni.iloc[0] >= 3 * ago)))
+        a = t.income_stmt
+        if a is not None and not a.empty and "Diluted EPS" in a.index:
+            a = a[sorted(a.columns, reverse=True)]; out["epsA"] = growth(a.loc["Diluted EPS"], 1)
+        info = t.info or {}
+        roe = info.get("returnOnEquity")
+        out["roe"] = round(float(roe) * 100, 1) if roe else 0.0
+        out["industry"], out["sector"] = str(info.get("industry") or ""), str(info.get("sector") or "")
+        out["name"] = str(info.get("longName") or info.get("shortName") or "")
+        out["ath"] = float(t.history(period="max", auto_adjust=False)["High"].max())
+    except Exception as e:
+        print(f"  fundamentals failed for {sym}: {type(e).__name__}")
+    return out
+
+
+def load_themes():
+    p = "themes.csv"
+    if not os.path.exists(p):
+        pd.DataFrame(THEMES, columns=["keyword", "theme", "scheme"]).to_csv(p, index=False)
+    t = pd.read_csv(p).fillna("")
+    return [(str(r.keyword).lower(), str(r.theme), str(r.scheme)) for r in t.itertuples() if str(r.keyword)]
+
+
+def theme_of(text, themes):
+    x = text.lower()
+    for k, th, sc in themes:
+        if k in x:
+            return f"{th} | {sc}"
+    return ""
+
+
+def weekly(df, a, mkt_up):
+    """Shortlist: non-large caps, liquid, strong fundamentals; ranked by a setup score. Not a prediction."""
+    d = df.copy()
+    d["d52"] = (d.h52 - d.ltp) / d.h52 * 100; d["dath"] = (d.ath - d.ltp) / d.ath * 100
+    m = [(d.ltp > d.sma150) & (d.ltp > d.sma200), d.sma150 > d.sma200, d.sma200 > d.sma200ago,
+         (d.sma50 > d.sma150) & (d.sma50 > d.sma200), d.ltp > d.sma50, d.ltp >= 1.3 * d.low52, d.d52 <= 25, d.rsr >= 70]
+    d["mm"] = sum(x.astype(int) for x in m)
+    c = [d.epsY >= 25, (d.epsA >= 25) & (d.roe >= 17), d.d52 <= 5, d.volx >= 1.5, d.rsr >= 80, d.instChg > 0]
+    d["cs"] = sum(x.astype(int) for x in c) + int(mkt_up)
+    d["ready"] = ((d.mm == 8) & (d.d52 <= a.zone) & (d.dath <= a.zone) & (d.rsN > 0) & (d.rsS > 0)).astype(int)
+    fund = (d.revY >= a.rev) & ((d.turnaround == 1) | (d.epsY >= a.eps)) & ((d.athProfit == 1) | a.no_ath_profit)
+    d = d[(d.mcap < MCAP_PROXY["Large"]) & (d.vol5 >= a.min_vol) & (d.deliv5 >= a.min_deliv) & fund].copy()
+    d["score"] = (d.turnaround * 20 + d.athProfit * 10 + (d.epsY >= 200) * 10 + (d.revY >= 50) * 10
+                  + (d.theme != "") * 10 + d.mm * 1.5 + d.cs * 1.5 + (d.pattern != "None") * 8
+                  + (d.volx >= 1.5) * 5 + d.ready * 5).clip(upper=100).round(1)
+    d["trigger"] = d.h52.round(2); d["stop"] = (d.h52 * (1 - a.stop / 100)).round(2)
+    return d.sort_values(["ready", "score"], ascending=False)
+
+
+def report(w, path, mkt_up, last, a):
+    e = html.escape
+    rows = ""
+    for r in w.itertuples():
+        flags = " ".join(f for f, ok in (("TURNAROUND", r.turnaround), ("RECORD PROFIT", r.athProfit), ("READY", r.ready)) if ok)
+        cr = lambda x: "n/a" if x != x else f"{x / 1e7:,.1f}"
+        rows += (f"<tr><td><b>{e(r.sym)}</b><br><span class=mu>{e(str(r.name))[:28]}</span></td><td>{e(CAP_NAME.get(r.mcap, ''))}</td>"
+                 f"<td>{r.score}</td><td>{e(flags)}</td><td>{r.ltp}</td><td>{r.trigger}</td><td>{r.stop}</td>"
+                 f"<td>{r.revY}</td><td>{r.epsY}</td><td>{cr(r.niQ)} / {cr(r.niAgo)}</td><td>{r.mm}/8</td><td>{r.cs}/7</td>"
+                 f"<td>{e(r.pattern)}</td><td>{r.deliv5:.0f}</td><td>{r.vol5:,.0f}</td><td class=l>{e(r.theme)}</td></tr>")
+    head = ("Stock,Cap,Score,Flags,LTP,Buy above,Stop,Rev YoY %,EPS YoY %,Net profit Q / year-ago (₹Cr),Trend T,CANSLIM,"
+            "Pattern,Deliv 5d %,Vol 5d avg,Theme | scheme").split(",")
+    th = "".join(f"<th>{e(h)}</th>" for h in head)
+    page = f"""<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SwingScan weekly list</title><style>body{{font:14px system-ui,sans-serif;margin:10px;background:#f6f7f9;color:#12161c}}
+.w{{overflow-x:auto}}table{{border-collapse:collapse;font-size:12px;white-space:nowrap}}th,td{{padding:5px 7px;border-bottom:1px solid #dfe3e8;text-align:right}}
+td:first-child,th:first-child,.l{{text-align:left}}.mu{{color:#5d6673;font-size:11px}}.c{{background:#fff;border:1px solid #dfe3e8;border-radius:8px;padding:8px;margin:8px 0}}
+@media(prefers-color-scheme:dark){{body{{background:#07090d;color:#e8ecf1}}.c{{background:#10151c;border-color:#222b36}}th,td{{border-color:#222b36}}}}</style></head><body>
+<h2>SwingScan weekly list</h2><div class=mu>Data as of {last:%d %b %Y} | {len(w)} stocks | Market trend (Nifty above 50 &amp; 200 DMA): <b>{'UP' if mkt_up else 'NOT UP'}</b></div>
+<div class=c>Filters: mid/small/micro caps; 5-day avg volume ≥ {a.min_vol:,}; 5-day avg delivery ≥ {a.min_deliv}%; revenue YoY ≥ {a.rev}%; EPS YoY ≥ {a.eps}% or loss-to-profit turnaround{'' if a.no_ath_profit else '; latest quarter profit is the highest of the quarters available'}.
+READY = full Minervini Trend Template and within {a.zone}% of 52-week and all-time high. Buy above = 52-week high pivot; stop = {a.stop}% below it (adjust to your own rules).
+Enter only on a breakout with volume at least 1.5x average, and only if the market trend is up.</div>
+<div class=w><table><tr>{th}</tr>{rows}</table></div>
+<div class="c mu">Education only, not advice. The score ranks setups; it does not predict multibaggers. Theme tags come from the industry name, not from company filings: verify scheme exposure yourself. Profit history uses only the last ~5 quarters Yahoo provides.</div></body></html>"""
+    open(path, "w", encoding="utf-8").write(page)
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--days", type=int, default=270, help="trading days of history (need >= 253)")
+    ap.add_argument("--no-fund", action="store_true", help="skip Yahoo fundamentals and the weekly list")
+    ap.add_argument("--holdings", default="holdings.csv"); ap.add_argument("--out", default="swingscan.csv")
+    ap.add_argument("--outdir", default=".", help="folder for the output files (e.g. a OneDrive/Google Drive folder)")
+    ap.add_argument("--min-vol", type=int, default=100000); ap.add_argument("--min-deliv", type=float, default=65)
+    ap.add_argument("--rev", type=float, default=25, help="min revenue growth YoY %%")
+    ap.add_argument("--eps", type=float, default=100, help="min EPS growth YoY %% (100 = EPS doubled)")
+    ap.add_argument("--zone", type=float, default=10); ap.add_argument("--stop", type=float, default=8)
+    ap.add_argument("--no-ath-profit", action="store_true", help="do not require record quarterly profit")
+    a = ap.parse_args(); os.makedirs(a.outdir, exist_ok=True)
+
+    print("Downloading NSE daily files (cached after the first run)...")
+    days = collect(a.days)
+    if len(days) < 210:
+        sys.exit(f"Only {len(days)} trading days loaded; need about 210+. Check your connection or NSE access.")
+    P = pd.concat([x[0] for x in days]).sort_values("date")
+    piv = lambda col: P.pivot(index="date", columns="SYMBOL", values=col)
+    C, Hh, Ll, V, Dv = piv("CLOSE_PRICE"), piv("HIGH_PRICE"), piv("LOW_PRICE"), piv("TTL_TRD_QNTY"), piv("DELIV_PER")
+    last = C.index[-1]; print("Latest session:", last.date())
+    I = pd.concat([x[1] for x in days if x[1] is not None]).pivot(index="date", columns="Index Name",
+                                                                   values="Closing Index Value").ffill()
+    ok = C.columns[(C.notna().sum() >= 200) & C.iloc[-1].notna()]
+    C, Hh, Ll, V, Dv = C[ok], Hh[ok], Ll[ok], V[ok], Dv[ok]
+    nm = next((n for n in ("nifty 50", "nifty 500") if n in I), None)
+    mkt_up = False
+    if nm:
+        ix = I[nm].dropna()
+        mkt_up = bool(len(ix) >= 200 and ix.iloc[-1] > ix.rolling(50).mean().iloc[-1] and ix.iloc[-1] > ix.rolling(200).mean().iloc[-1])
+    print("Market trend up (Nifty above 50 and 200 DMA):", mkt_up)
+
+    ret = lambda df, n: df.iloc[-1] / df.iloc[-1 - n] - 1 if len(df) > n else df.iloc[-1] * np.nan
+    wr = 0.4 * ret(C, 63) + 0.2 * ret(C, 126) + 0.2 * ret(C, 189) + 0.2 * ret(C, 252)
+    rsr = (wr.rank(pct=True) * 98 + 1).round()
+    r63 = ret(C, 63) * 100
+    n500 = ret(I[["nifty 500"]], 63).iloc[0] * 100 if "nifty 500" in I else 0
+    sma = lambda n: C.rolling(n).mean()
+    s50, s150, s200, s200ago = sma(50).iloc[-1], sma(150).iloc[-1], sma(200).iloc[-1], sma(200).iloc[-22]
+
+    n500l, n100, mid, small = (index_list(n) for n in ("ind_nifty500list.csv", "ind_nifty100list.csv",
+                                                       "ind_niftymidcap150list.csv", "ind_niftysmallcap250list.csv"))
+    ind = dict(zip(n500l["Symbol"], n500l["Industry"]))
+    big, mids, smalls = set(n100["Symbol"]), set(mid["Symbol"]), set(small["Symbol"])
+    cap = lambda s: "Large" if s in big else "Mid" if s in mids else "Small" if s in smalls else "Micro"
+    oi = futures_oi(last.date()); fno = set(oi.index) if len(oi) else set()
+    day = P[P["date"] == last].set_index("SYMBOL")
+    hold = pd.read_csv(a.holdings).set_index("sym")["instChg"].to_dict() if os.path.exists(a.holdings) else {}
+
+    rows = []
+    for s in ok:
+        d = day.loc[s]; sec = ind.get(s, "Other")
+        sidx = SECTOR_IDX.get(sec, "nifty 500")
+        sret = ret(I[[sidx]], 63).iloc[0] * 100 if sidx in I else n500
+        rng = d.HIGH_PRICE - d.LOW_PRICE
+        body = abs(d.CLOSE_PRICE - d.OPEN_PRICE) / rng * 100 if rng > 0 and d.CLOSE_PRICE > d.OPEN_PRICE else 0
+        pat = pattern(C[s].values[-120:], Hh[s].values[-120:], Ll[s].values[-120:], V[s].values[-120:])
+        rows.append(dict(sym=s, sector=str(sec).replace(",", " "), mcap=MCAP_PROXY[cap(s)], ltp=d.CLOSE_PRICE,
+                         h52=Hh[s].tail(250).max(), ath=Hh[s].tail(250).max(), vol=d.TTL_TRD_QNTY,
+                         deliv=d.DELIV_PER, rsN=r63[s] - n500, rsS=r63[s] - sret, revQ=0, revY=0, epsQ=0, epsY=0,
+                         pattern=pat, volx=d.TTL_TRD_QNTY / V[s].iloc[-21:-1].mean(), candle=body,
+                         fno=int(s in fno), pchg=(d.CLOSE_PRICE / d.PREV_CLOSE - 1) * 100,
+                         oichg=float(oi.loc[s, "oichg"]) if s in fno else 0, turn=d.TURNOVER_LACS / 100,
+                         sma50=s50[s], sma150=s150[s], sma200=s200[s], sma200ago=s200ago[s],
+                         low52=Ll[s].tail(250).min(), rsr=rsr[s], epsA=0, roe=0, instChg=hold.get(s, 0),
+                         vol5=V[s].tail(5).mean(), deliv5=Dv[s].tail(5).mean()))
+    df = pd.DataFrame(rows)
+    for k in ("revQ", "revY", "epsQ", "epsY", "epsA", "roe", "instChg", "ath", "niQ", "niPrev", "niAgo"):
+        df[k] = df[k].astype(float) if k in df else np.nan
+    for k in ("athProfit", "turnaround"):
+        df[k] = 0
+    for k in ("industry", "name", "theme"):
+        df[k] = ""
+
+    if not a.no_fund:
+        themes = load_themes()
+        cand = df[(df.rsN > 0) & (df.vol >= a.min_vol) & (df.ltp > df.sma200) & (df.ltp >= 0.75 * df.h52)]
+        print(f"Fetching fundamentals for {len(cand)} candidates (cached 7 days)...")
+        fp = f"{CACHE}/fund.json"; fc = json.load(open(fp)) if os.path.exists(fp) else {}
+        for n, s in enumerate(cand.sym, 1):
+            e = fc.get(s)
+            if not e or time.time() - e["t"] > 7 * 86400 or "turnaround" not in e["v"]:
+                e = {"t": time.time(), "v": fundamentals(s)}; fc[s] = e; time.sleep(0.6)
+            v = e["v"]; m = df.sym == s
+            for k in ("revQ", "revY", "epsQ", "epsY", "epsA", "roe", "niQ", "niPrev", "niAgo"):
+                df.loc[m, k] = float(v.get(k, 0) or 0) if k not in ("niQ", "niPrev", "niAgo") else float(v.get(k, np.nan))
+            for k in ("athProfit", "turnaround"):
+                df.loc[m, k] = int(v.get(k, 0))
+            for k in ("industry", "name"):
+                df.loc[m, k] = str(v.get(k, ""))
+            df.loc[m, "theme"] = theme_of(f"{v.get('industry', '')} {v.get('sector', '')} {v.get('name', '')}", themes)
+            if v.get("ath") == v.get("ath") and v.get("ath"):
+                df.loc[m, "ath"] = max(v["ath"], df.loc[m, "h52"].iloc[0])
+            if n % 20 == 0:
+                json.dump(fc, open(fp, "w")); print(f"  {n}/{len(cand)}")
+        json.dump(fc, open(fp, "w"))
+        w = weekly(df, a, mkt_up)
+        w.to_csv(os.path.join(a.outdir, "weekly_list.csv"), index=False)
+        report(w, os.path.join(a.outdir, "weekly_report.html"), mkt_up, last, a)
+        print(f"Weekly list: {len(w)} stocks ({int(w.ready.sum())} READY) -> weekly_list.csv, weekly_report.html")
+    else:
+        print("Skipped fundamentals: no weekly list; growth/ROE are 0 in the CSV.")
+
+    out = df[COLS].replace([np.inf, -np.inf], np.nan).fillna(0).round(2)
+    out.to_csv(os.path.join(a.outdir, a.out), index=False)
+    print(f"Wrote {len(out)} stocks to {os.path.join(a.outdir, a.out)}.")
+
+
+if __name__ == "__main__":
+    main()
