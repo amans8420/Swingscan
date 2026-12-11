@@ -158,7 +158,7 @@ def fundamentals(sym):
     import yfinance as yf
     nan = float("nan")
     out = dict(revQ=0.0, revY=0.0, epsQ=0.0, epsY=0.0, epsA=0.0, roe=0.0, ath=nan, niQ=nan, niPrev=nan, niAgo=nan,
-               athProfit=0, turnaround=0, industry="", sector="", name="")
+               athProfit=0, turnaround=0, industry="", sector="", name="", ver=2)
     try:
         t = yf.Ticker(sym + ".NS")
         q = t.quarterly_income_stmt
@@ -183,6 +183,10 @@ def fundamentals(sym):
         if a is not None and not a.empty and "Diluted EPS" in a.index:
             a = a[sorted(a.columns, reverse=True)]; out["epsA"] = growth(a.loc["Diluted EPS"], 1)
         info = t.info or {}
+        for k, ik in (("revY", "revenueGrowth"), ("epsY", "earningsQuarterlyGrowth")):  # fallback when Yahoo lacks 5 quarters
+            g = info.get(ik)
+            if not out[k] and g is not None and g == g:
+                out[k] = round(float(g) * 100, 1)
         roe = info.get("returnOnEquity")
         out["roe"] = round(float(roe) * 100, 1) if roe else 0.0
         out["industry"], out["sector"] = str(info.get("industry") or ""), str(info.get("sector") or "")
@@ -338,7 +342,7 @@ def main():
         fp = f"{CACHE}/fund.json"; fc = json.load(open(fp)) if os.path.exists(fp) else {}
         for n, s in enumerate(cand.sym, 1):
             e = fc.get(s)
-            if not e or time.time() - e["t"] > 7 * 86400 or "turnaround" not in e["v"]:
+            if not e or time.time() - e["t"] > 7 * 86400 or "turnaround" not in e["v"] or e["v"].get("ver") != 2:
                 e = {"t": time.time(), "v": fundamentals(s)}; fc[s] = e; time.sleep(0.6)
             v = e["v"]; m = df.sym == s
             for k in ("revQ", "revY", "epsQ", "epsY", "epsA", "roe", "niQ", "niPrev", "niAgo"):
@@ -353,6 +357,10 @@ def main():
             if n % 20 == 0:
                 json.dump(fc, open(fp, "w")); print(f"  {n}/{len(cand)}")
         json.dump(fc, open(fp, "w"))
+        nl = df.loc[cand.index]; nl = nl[nl.mcap < MCAP_PROXY["Large"]]
+        print(f"  Funnel (non-large candidates {len(nl)}): vol5>=50k {int((nl.vol5 >= 50000).sum())}, deliv5>=40 {int((nl.deliv5 >= 40).sum())}, "
+              f"revY known {int((nl.revY != 0).sum())}, revY>=10 {int((nl.revY >= 10).sum())}, epsY>=25 {int((nl.epsY >= 25).sum())}, "
+              f"turnaround {int((nl.turnaround == 1).sum())}, record profit {int((nl.athProfit == 1).sum())}")
         parts = []
         for tn, ov in TIERS:
             t = weekly(df, argparse.Namespace(**{**vars(a), **ov}), mkt_up); t["tier"] = tn; parts.append(t)
