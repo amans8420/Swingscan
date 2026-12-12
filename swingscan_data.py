@@ -158,7 +158,8 @@ def fundamentals(sym):
     import yfinance as yf
     nan = float("nan")
     out = dict(revQ=0.0, revY=0.0, epsQ=0.0, epsY=0.0, epsA=0.0, roe=0.0, ath=nan, niQ=nan, niPrev=nan, niAgo=nan,
-               athProfit=0, turnaround=0, industry="", sector="", name="", ver=2)
+               athProfit=0, turnaround=0, industry="", sector="", name="", qPos=0, aPos=0, revCagr=nan, de=nan, opm=nan,
+               insiders=nan, inst=nan, fcf=0, ver=3)
     try:
         t = yf.Ticker(sym + ".NS")
         q = t.quarterly_income_stmt
@@ -176,17 +177,34 @@ def fundamentals(sym):
                     out["niPrev"] = float(ni.iloc[1]) if len(ni) > 1 else nan
                     out["niAgo"] = float(ni.iloc[4]) if len(ni) > 4 else nan
                     ago, prev = out["niAgo"], out["niPrev"]
+                    out["qPos"] = int(len(ni) >= 4 and (ni > 0).all())
                     out["athProfit"] = int(len(ni) >= 4 and ni.iloc[0] > 0 and ni.iloc[0] >= ni.max())
                     out["turnaround"] = int(ni.iloc[0] > 0 and ((ago == ago and ago <= 0) or (prev == prev and prev <= 0)
                                                                or (ago == ago and ago > 0 and ni.iloc[0] >= 3 * ago)))
         a = t.income_stmt
-        if a is not None and not a.empty and "Diluted EPS" in a.index:
-            a = a[sorted(a.columns, reverse=True)]; out["epsA"] = growth(a.loc["Diluted EPS"], 1)
+        if a is not None and not a.empty:
+            a = a[sorted(a.columns, reverse=True)]
+            if "Diluted EPS" in a.index:
+                out["epsA"] = growth(a.loc["Diluted EPS"], 1)
+            arow = next((r for r in ("Net Income", "Net Income Common Stockholders") if r in a.index), None)
+            if arow:
+                an = a.loc[arow].dropna()
+                out["aPos"] = int(len(an) >= 3 and (an > 0).all())
+            if "Total Revenue" in a.index:
+                rv = a.loc["Total Revenue"].dropna()
+                if len(rv) >= 3 and rv.iloc[-1] > 0 and rv.iloc[0] > 0:
+                    out["revCagr"] = round(float((rv.iloc[0] / rv.iloc[-1]) ** (1 / (len(rv) - 1)) - 1) * 100, 1)
         info = t.info or {}
         for k, ik in (("revY", "revenueGrowth"), ("epsY", "earningsQuarterlyGrowth")):  # fallback when Yahoo lacks 5 quarters
             g = info.get(ik)
             if not out[k] and g is not None and g == g:
                 out[k] = round(float(g) * 100, 1)
+        for k, ik, mult in (("de", "debtToEquity", 1), ("opm", "operatingMargins", 100),
+                            ("insiders", "heldPercentInsiders", 100), ("inst", "heldPercentInstitutions", 100)):
+            v = info.get(ik)
+            if v is not None and v == v:
+                out[k] = round(float(v) * mult, 1)
+        out["fcf"] = int((info.get("freeCashflow") or 0) > 0)
         roe = info.get("returnOnEquity")
         out["roe"] = round(float(roe) * 100, 1) if roe else 0.0
         out["industry"], out["sector"] = str(info.get("industry") or ""), str(info.get("sector") or "")
@@ -213,8 +231,7 @@ def theme_of(text, themes):
     return ""
 
 
-def weekly(df, a, mkt_up):
-    """Shortlist: non-large caps, liquid, strong fundamentals; ranked by a setup score. Not a prediction."""
+def _trend(df, a, mkt_up):
     d = df.copy()
     d["d52"] = (d.h52 - d.ltp) / d.h52 * 100; d["dath"] = (d.ath - d.ltp) / d.ath * 100
     m = [(d.ltp > d.sma150) & (d.ltp > d.sma200), d.sma150 > d.sma200, d.sma200 > d.sma200ago,
@@ -223,6 +240,26 @@ def weekly(df, a, mkt_up):
     c = [d.epsY >= 25, (d.epsA >= 25) & (d.roe >= 17), d.d52 <= 5, d.volx >= 1.5, d.rsr >= 80, d.instChg > 0]
     d["cs"] = sum(x.astype(int) for x in c) + int(mkt_up)
     d["ready"] = ((d.mm == 8) & (d.d52 <= a.zone) & (d.dath <= a.zone) & (d.rsN > 0) & (d.rsS > 0)).astype(int)
+    return d
+
+
+def gems(df, a, mkt_up):
+    """Consistently profitable, financially sound non-large caps, with trend status and stake changes."""
+    d = _trend(df, a, mkt_up)
+    q = ((d.qPos == 1) & (d.aPos == 1) & (d.revCagr >= a.gem_cagr) & (d.roe >= a.gem_roe)
+         & ((d.de <= a.gem_de) | d.de.isna()) & (d.opm > 0))
+    d = d[(d.mcap < MCAP_PROXY["Large"]) & (d.vol5 >= a.min_vol) & (d.deliv5 >= 40) & q].copy()
+    d["stakeUp"] = d[["promChg", "fiiChg", "diiChg"]].gt(0).sum(axis=1)
+    d["quality"] = ((d.revCagr >= 25) * 10 + (d.roe >= 20) * 10 + (d.de <= 30) * 5 + (d.opm >= 15) * 5 + (d.fcf == 1) * 10
+                    + (d.epsY >= 25) * 10 + (d.revY >= 15) * 10 + d.stakeUp * 5 + (d.theme != "") * 5
+                    + d.mm * 2 + d.ready * 5).clip(upper=100)
+    d["trigger"] = d.h52.round(2); d["stop"] = (d.h52 * (1 - a.stop / 100)).round(2)
+    return d.sort_values(["ready", "quality"], ascending=False)
+
+
+def weekly(df, a, mkt_up):
+    """Shortlist: non-large caps, liquid, strong fundamentals; ranked by a setup score. Not a prediction."""
+    d = _trend(df, a, mkt_up)
     fund = (d.revY >= a.rev) & ((d.turnaround == 1) | (d.epsY >= a.eps)) & ((d.athProfit == 1) | a.no_ath_profit)
     d = d[(d.mcap < MCAP_PROXY["Large"]) & (d.vol5 >= a.min_vol) & (d.deliv5 >= a.min_deliv) & fund].copy()
     d["score"] = (d.turnaround * 20 + d.athProfit * 10 + (d.epsY >= 200) * 10 + (d.revY >= 50) * 10
@@ -232,7 +269,7 @@ def weekly(df, a, mkt_up):
     return d.sort_values(["ready", "score"], ascending=False)
 
 
-def report(w, path, mkt_up, last, a, fnote=""):
+def report(w, path, mkt_up, last, a, fnote="", g=None):
     e = html.escape
     rows, prev = "", None
     for r in w.itertuples():
@@ -247,6 +284,24 @@ def report(w, path, mkt_up, last, a, fnote=""):
     head = ("Stock,Cap,Score,Flags,LTP,Buy above,Stop,Rev YoY %,EPS YoY %,Net profit Q / year-ago (₹Cr),Trend T,CANSLIM,"
             "Pattern,Deliv 5d %,Vol 5d avg,Theme | scheme").split(",")
     th = "".join(f"<th>{e(h)}</th>" for h in head)
+    gtable = ""
+    if g is not None:
+        ghead = ("Stock,Cap,Quality,Flags,LTP,Buy above,Stop,ROE %,Debt/Eq %,Op margin %,Rev CAGR %,Trend T,"
+                 "Stake change P / F / D (pp),Theme | scheme").split(",")
+        gth = "".join(f"<th>{e(h)}</th>" for h in ghead)
+        na = lambda x: "n/a" if x != x else x
+        sg = lambda x: "n/a" if x != x else f"{x:+.1f}"
+        grows = ""
+        for r in g.itertuples():
+            fl = " ".join(f for f, ok in (("READY", r.ready), ("FCF+", r.fcf)) if ok)
+            grows += (f"<tr><td><b>{e(r.sym)}</b><br><span class=mu>{e(str(r.name))[:28]}</span></td><td>{e(CAP_NAME.get(r.mcap, ''))}</td>"
+                      f"<td>{r.quality:.0f}</td><td>{e(fl)}</td><td>{r.ltp}</td><td>{r.trigger}</td><td>{r.stop}</td><td>{r.roe}</td>"
+                      f"<td>{na(r.de)}</td><td>{na(r.opm)}</td><td>{na(r.revCagr)}</td><td>{r.mm}/8</td>"
+                      f"<td>{sg(r.promChg)} / {sg(r.fiiChg)} / {sg(r.diiChg)}</td><td class=l>{e(r.theme)}</td></tr>")
+        gtable = (f"<h3>Fundamental gems ({len(g)})</h3><div class=mu>Profitable in every available quarter and year, revenue CAGR, ROE and debt "
+                  f"within limits, positive operating margin. Stake change columns (promoter / FII / DII, percentage points) come from "
+                  f"holdings.csv; n/a means not filled in. Fill holdings_todo.csv from NSE or BSE shareholding patterns.</div>"
+                  f"<div class=w><table><tr>{gth}</tr>{grows}</table></div>")
     page = f"""<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>SwingScan weekly list</title><style>body{{font:14px system-ui,sans-serif;margin:10px;background:#f6f7f9;color:#12161c}}
 .w{{overflow-x:auto}}table{{border-collapse:collapse;font-size:12px;white-space:nowrap}}th,td{{padding:5px 7px;border-bottom:1px solid #dfe3e8;text-align:right}}
@@ -257,6 +312,7 @@ td:first-child,th:first-child,.l{{text-align:left}}.mu{{color:#5d6673;font-size:
 READY = full Minervini Trend Template and within {a.zone}% of 52-week and all-time high. Buy above = 52-week high pivot; stop = {a.stop}% below it (adjust to your own rules).
 Enter only on a breakout with volume at least 1.5x average, and only if the market trend is up.</div>
 <div class=w><table><tr>{th}</tr>{rows}</table></div>
+{gtable}
 <div class="c mu">Education only, not advice. The score ranks setups; it does not predict multibaggers. Theme tags come from the industry name, not from company filings: verify scheme exposure yourself. Profit history uses only the last ~5 quarters Yahoo provides.</div></body></html>"""
     open(path, "w", encoding="utf-8").write(page)
 
@@ -271,6 +327,8 @@ def main():
     ap.add_argument("--rev", type=float, default=25, help="min revenue growth YoY %%")
     ap.add_argument("--eps", type=float, default=100, help="min EPS growth YoY %% (100 = EPS doubled)")
     ap.add_argument("--zone", type=float, default=10); ap.add_argument("--stop", type=float, default=8)
+    ap.add_argument("--gem-cagr", type=float, default=15, help="gems: min 3-4 year revenue CAGR %%")
+    ap.add_argument("--gem-roe", type=float, default=15); ap.add_argument("--gem-de", type=float, default=100, help="gems: max debt/equity %%")
     ap.add_argument("--no-ath-profit", action="store_true", help="do not require record quarterly profit")
     a = ap.parse_args(); os.makedirs(a.outdir, exist_ok=True)
 
@@ -308,7 +366,18 @@ def main():
     cap = lambda s: "Large" if s in big else "Mid" if s in mids else "Small" if s in smalls else "Micro"
     oi = futures_oi(last.date()); fno = set(oi.index) if len(oi) else set()
     day = P[P["date"] == last].set_index("SYMBOL")
-    hold = pd.read_csv(a.holdings).set_index("sym")["instChg"].to_dict() if os.path.exists(a.holdings) else {}
+    hd = pd.read_csv(a.holdings).set_index("sym") if os.path.exists(a.holdings) else pd.DataFrame()
+    for c in ("promChg", "fiiChg", "diiChg", "instChg"):
+        if c not in hd:
+            hd[c] = np.nan
+    hg = lambda c, s: float(pd.to_numeric(hd[c].get(s, np.nan), errors="coerce"))
+
+    def inst_of(s):
+        i = hg("instChg", s)
+        if i == i:
+            return i
+        f, d_ = hg("fiiChg", s), hg("diiChg", s)
+        return 0.0 if (f != f and d_ != d_) else float(np.nansum([f, d_]))
 
     rows = []
     for s in ok:
@@ -325,12 +394,12 @@ def main():
                          fno=int(s in fno), pchg=(d.CLOSE_PRICE / d.PREV_CLOSE - 1) * 100,
                          oichg=float(oi.loc[s, "oichg"]) if s in fno else 0, turn=d.TURNOVER_LACS / 100,
                          sma50=s50[s], sma150=s150[s], sma200=s200[s], sma200ago=s200ago[s],
-                         low52=Ll[s].tail(250).min(), rsr=rsr[s], epsA=0, roe=0, instChg=hold.get(s, 0),
+                         low52=Ll[s].tail(250).min(), rsr=rsr[s], epsA=0, roe=0, instChg=inst_of(s), promChg=hg("promChg", s), fiiChg=hg("fiiChg", s), diiChg=hg("diiChg", s),
                          vol5=V[s].tail(5).mean(), deliv5=Dv[s].tail(5).mean()))
     df = pd.DataFrame(rows)
-    for k in ("revQ", "revY", "epsQ", "epsY", "epsA", "roe", "instChg", "ath", "niQ", "niPrev", "niAgo"):
+    for k in ("revQ", "revY", "epsQ", "epsY", "epsA", "roe", "instChg", "ath", "niQ", "niPrev", "niAgo", "revCagr", "de", "opm", "insiders", "inst"):
         df[k] = df[k].astype(float) if k in df else np.nan
-    for k in ("athProfit", "turnaround"):
+    for k in ("athProfit", "turnaround", "qPos", "aPos", "fcf"):
         df[k] = 0
     for k in ("industry", "name", "theme"):
         df[k] = ""
@@ -342,13 +411,16 @@ def main():
         fp = f"{CACHE}/fund.json"; fc = json.load(open(fp)) if os.path.exists(fp) else {}
         for n, s in enumerate(cand.sym, 1):
             e = fc.get(s)
-            if not e or time.time() - e["t"] > 7 * 86400 or "turnaround" not in e["v"] or e["v"].get("ver") != 2:
+            if not e or time.time() - e["t"] > 7 * 86400 or "turnaround" not in e["v"] or e["v"].get("ver") != 3:
                 e = {"t": time.time(), "v": fundamentals(s)}; fc[s] = e; time.sleep(0.6)
             v = e["v"]; m = df.sym == s
             for k in ("revQ", "revY", "epsQ", "epsY", "epsA", "roe", "niQ", "niPrev", "niAgo"):
                 df.loc[m, k] = float(v.get(k, 0) or 0) if k not in ("niQ", "niPrev", "niAgo") else float(v.get(k, np.nan))
-            for k in ("athProfit", "turnaround"):
+            for k in ("athProfit", "turnaround", "qPos", "aPos", "fcf"):
                 df.loc[m, k] = int(v.get(k, 0))
+            for k in ("revCagr", "de", "opm", "insiders", "inst"):
+                x = v.get(k)
+                df.loc[m, k] = float(x) if x is not None else np.nan
             for k in ("industry", "name"):
                 df.loc[m, k] = str(v.get(k, ""))
             df.loc[m, "theme"] = theme_of(f"{v.get('industry', '')} {v.get('sector', '')} {v.get('name', '')}", themes)
@@ -369,7 +441,11 @@ def main():
         got = int(((df.industry != "") | df.niQ.notna()).sum())
         fnote = f"fundamentals found for {got} of {len(cand)} candidates"
         w.to_csv(os.path.join(a.outdir, "weekly_list.csv"), index=False)
-        report(w, os.path.join(a.outdir, "weekly_report.html"), mkt_up, last, a, fnote)
+        gm = gems(df, a, mkt_up)
+        gm.to_csv(os.path.join(a.outdir, "gems_list.csv"), index=False)
+        pd.DataFrame({"sym": gm.sym, "promChg": "", "fiiChg": "", "diiChg": ""}).to_csv(os.path.join(a.outdir, "holdings_todo.csv"), index=False)
+        print(f"Gems: {len(gm)} stocks ({int(gm.ready.sum())} READY)")
+        report(w, os.path.join(a.outdir, "weekly_report.html"), mkt_up, last, a, fnote, gm)
         print(f"Weekly list: {len(w)} stocks ({int(w.ready.sum())} READY); {fnote}")
     else:
         print("Skipped fundamentals: no weekly list; growth/ROE are 0 in the CSV.")
