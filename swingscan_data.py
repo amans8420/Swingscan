@@ -158,8 +158,8 @@ def fundamentals(sym):
     import yfinance as yf
     nan = float("nan")
     out = dict(revQ=0.0, revY=0.0, epsQ=0.0, epsY=0.0, epsA=0.0, roe=0.0, ath=nan, niQ=nan, niPrev=nan, niAgo=nan,
-               athProfit=0, turnaround=0, industry="", sector="", name="", qPos=0, aPos=0, qN=0, qP=0, aN=0, aP=0, revCagr=nan, de=nan, opm=nan,
-               insiders=nan, inst=nan, fcf=0, ver=4)
+               athProfit=0, turnaround=0, industry="", sector="", name="", qPos=0, aPos=0, qN=0, qP=0, aN=0, aP=0, athAge=nan, revCagr=nan, de=nan, opm=nan,
+               insiders=nan, inst=nan, fcf=0, ver=5)
     try:
         t = yf.Ticker(sym + ".NS")
         q = t.quarterly_income_stmt
@@ -211,7 +211,9 @@ def fundamentals(sym):
         out["roe"] = round(float(roe) * 100, 1) if roe else 0.0
         out["industry"], out["sector"] = str(info.get("industry") or ""), str(info.get("sector") or "")
         out["name"] = str(info.get("longName") or info.get("shortName") or "")
-        out["ath"] = float(t.history(period="max", auto_adjust=False)["High"].max())
+        hh = t.history(period="max", auto_adjust=False)["High"].dropna()
+        out["ath"] = float(hh.max())
+        ix = hh.idxmax(); out["athAge"] = float((pd.Timestamp.now(tz=getattr(ix, "tzinfo", None)) - ix).days)
     except Exception as e:
         print(f"  fundamentals failed for {sym}: {type(e).__name__}")
     return out
@@ -263,6 +265,26 @@ def gems(df, a, mkt_up):
     return d.sort_values(["gtier", "ready", "quality"], ascending=[True, False, False])
 
 
+def breakouts(df, a, mkt_up):
+    """Near all-time high, full Trend Template, improving profit and EPS. MULTI-YEAR = previous ATH is old."""
+    d = _trend(df, a, mkt_up)
+    d["multi"] = (d.athAge >= a.multi_years * 365).astype(int)
+    tech = (d.mm == 8) & (d.dath <= a.ath_zone) & (d.rsN > 0) & (d.rsS > 0)
+    liq = (d.vol5 >= a.min_vol) & (d.deliv5 >= 40)
+    fund = (d.niQ > 0) & (d.niQ > d.niPrev) & ((d.niQ > d.niAgo) | d.niAgo.isna()) & (d.epsQ > 0) & (d.epsY > 0)
+    print(f"  ATH funnel: within {a.ath_zone:g}% of ATH {int((d.dath <= a.ath_zone).sum())}, + Trend Template 8/8 {int(tech.sum())}, "
+          f"+ liquid {int((tech & liq).sum())}, + profit and EPS improving {int((tech & liq & fund).sum())}")
+    d = d[tech & liq & fund].copy()
+    d["trigger"] = d.ath.round(2); d["stop"] = (d.ath * (1 - a.stop / 100)).round(2)
+    d["score"] = ((d.dath <= 3) * 15 + ((d.dath > 3) & (d.dath <= 6)) * 10 + (d.dath > 6) * 5
+                  + (d.tight <= 6) * 10 + ((d.tight > 6) & (d.tight <= 9)) * 5 + (d.dry <= 0.9) * 5 + (d.volx >= 1.5) * 5
+                  + (d.pattern != "None") * 8 + (d.rsr >= 90) * 10 + ((d.rsr >= 80) & (d.rsr < 90)) * 6
+                  + (d.epsY >= 50) * 8 + ((d.epsY >= 25) & (d.epsY < 50)) * 5 + (d.niQ >= 1.2 * d.niPrev) * 5
+                  + (d.turnaround == 1) * 4 + (d.athProfit == 1) * 4 + d.multi * 15 + (d.athAge >= 3 * 365) * 5
+                  + int(mkt_up) * 5).clip(upper=100)
+    return d.sort_values(["multi", "score"], ascending=False)
+
+
 def weekly(df, a, mkt_up):
     """Shortlist: non-large caps, liquid, strong fundamentals; ranked by a setup score. Not a prediction."""
     d = _trend(df, a, mkt_up)
@@ -275,7 +297,7 @@ def weekly(df, a, mkt_up):
     return d.sort_values(["ready", "score"], ascending=False)
 
 
-def report(w, path, mkt_up, last, a, fnote="", g=None):
+def report(w, path, mkt_up, last, a, fnote="", g=None, b=None):
     e = html.escape
     rows, prev = "", None
     for r in w.itertuples():
@@ -290,6 +312,27 @@ def report(w, path, mkt_up, last, a, fnote="", g=None):
     head = ("Stock,Cap,Score,Flags,LTP,Buy above,Stop,Rev YoY %,EPS YoY %,Net profit Q / year-ago (₹Cr),Trend T,CANSLIM,"
             "Pattern,Deliv 5d %,Vol 5d avg,Theme | scheme").split(",")
     th = "".join(f"<th>{e(h)}</th>" for h in head)
+    btable = ""
+    if b is not None:
+        bhead = ("Stock,Cap,Score,Flags,LTP,% below ATH,Years since ATH,Buy above ATH,Stop,Profit Q / prev Q (\u20b9Cr),"
+                 "EPS QoQ / YoY %,Trend T,RS rtg,15d range %,Vol dry-up,Theme | scheme").split(",")
+        bth = "".join(f"<th>{e(h)}</th>" for h in bhead)
+        crr = lambda x: "n/a" if x != x else f"{x / 1e7:,.1f}"
+        brows = ""
+        for r in b.itertuples():
+            pat = "" if r.pattern == "None" else r.pattern
+            fl = " ".join(f for f, ok in (("MULTI-YEAR", r.multi), (pat, bool(pat)), ("READY", r.ready)) if ok)
+            yrs = "n/a" if r.athAge != r.athAge else f"{r.athAge / 365:.1f}"
+            brows += (f"<tr><td><b>{e(r.sym)}</b><br><span class=mu>{e(str(r.name))[:28]}</span></td><td>{e(CAP_NAME.get(r.mcap, ''))}</td>"
+                      f"<td>{r.score:.0f}</td><td>{e(fl)}</td><td>{r.ltp}</td><td>{r.dath:.1f}</td><td>{yrs}</td><td>{r.trigger}</td><td>{r.stop}</td>"
+                      f"<td>{crr(r.niQ)} / {crr(r.niPrev)}</td><td>{r.epsQ} / {r.epsY}</td><td>{r.mm}/8</td><td>{r.rsr:.0f}</td>"
+                      f"<td>{r.tight:.1f}</td><td>{r.dry:.2f}</td><td class=l>{e(r.theme)}</td></tr>")
+        btable = (f"<h3>All-time-high breakout watchlist ({len(b)})</h3><div class=mu>Within {a.ath_zone:g}% of the all-time high, all 8 Trend Template rules, "
+                  f"relative strength above 0 versus Nifty 500 and sector, latest quarter profit above the previous quarter and the year-ago quarter, EPS up "
+                  f"quarter on quarter and year on year. MULTI-YEAR means the previous all-time high is at least {a.multi_years:g} years old. "
+                  f"Score ranks breakout readiness (closeness, tight range, volume dry-up, pattern, strength, earnings); it is not a probability. "
+                  f"Buy only on a breakout above the all-time high with volume 1.5x average or more.</div>"
+                  f"<div class=w><table><tr>{bth}</tr>{brows}</table></div>")
     gtable = ""
     if g is not None:
         ghead = ("Stock,Cap,Quality,Flags,LTP,Buy above,Stop,ROE %,Debt/Eq %,Op margin %,Rev CAGR %,Trend T,"
@@ -314,7 +357,7 @@ def report(w, path, mkt_up, last, a, fnote="", g=None):
 td:first-child,th:first-child,.l{{text-align:left}}.mu{{color:#5d6673;font-size:11px}}.c{{background:#fff;border:1px solid #dfe3e8;border-radius:8px;padding:8px;margin:8px 0}}
 @media(prefers-color-scheme:dark){{body{{background:#07090d;color:#e8ecf1}}.c{{background:#10151c;border-color:#222b36}}th,td{{border-color:#222b36}}}}</style></head><body>
 <h2>SwingScan weekly list</h2><div class=mu>Data as of {last:%d %b %Y} | {len(w)} stocks | {fnote} | Market trend (Nifty above 50 &amp; 200 DMA): <b>{'UP' if mkt_up else 'NOT UP'}</b></div>
-<div class=c>Tier A filters (B and C are looser, see the section headings): mid/small/micro caps; 5-day avg volume ≥ {a.min_vol:,}; 5-day avg delivery ≥ {a.min_deliv}%; revenue YoY ≥ {a.rev}%; EPS YoY ≥ {a.eps}% or loss-to-profit turnaround{'' if a.no_ath_profit else '; latest quarter profit is the highest of the quarters available'}.
+{btable}<div class=c>Tier A filters (B and C are looser, see the section headings): mid/small/micro caps; 5-day avg volume ≥ {a.min_vol:,}; 5-day avg delivery ≥ {a.min_deliv}%; revenue YoY ≥ {a.rev}%; EPS YoY ≥ {a.eps}% or loss-to-profit turnaround{'' if a.no_ath_profit else '; latest quarter profit is the highest of the quarters available'}.
 READY = full Minervini Trend Template and within {a.zone}% of 52-week and all-time high. Buy above = 52-week high pivot; stop = {a.stop}% below it (adjust to your own rules).
 Enter only on a breakout with volume at least 1.5x average, and only if the market trend is up.</div>
 <div class=w><table><tr>{th}</tr>{rows}</table></div>
@@ -335,6 +378,8 @@ def main():
     ap.add_argument("--zone", type=float, default=10); ap.add_argument("--stop", type=float, default=8)
     ap.add_argument("--gem-cagr", type=float, default=15, help="gems: min 3-4 year revenue CAGR %%")
     ap.add_argument("--gem-roe", type=float, default=15); ap.add_argument("--gem-de", type=float, default=100, help="gems: max debt/equity %%")
+    ap.add_argument("--ath-zone", type=float, default=10, help="breakouts: max %% below all-time high")
+    ap.add_argument("--multi-years", type=float, default=1.5, help="breakouts: previous ATH must be at least this many years old")
     ap.add_argument("--no-ath-profit", action="store_true", help="do not require record quarterly profit")
     a = ap.parse_args(); os.makedirs(a.outdir, exist_ok=True)
 
@@ -401,9 +446,11 @@ def main():
                          oichg=float(oi.loc[s, "oichg"]) if s in fno else 0, turn=d.TURNOVER_LACS / 100,
                          sma50=s50[s], sma150=s150[s], sma200=s200[s], sma200ago=s200ago[s],
                          low52=Ll[s].tail(250).min(), rsr=rsr[s], epsA=0, roe=0, instChg=inst_of(s), promChg=hg("promChg", s), fiiChg=hg("fiiChg", s), diiChg=hg("diiChg", s),
-                         vol5=V[s].tail(5).mean(), deliv5=Dv[s].tail(5).mean()))
+                         vol5=V[s].tail(5).mean(), deliv5=Dv[s].tail(5).mean(),
+                         tight=(Hh[s].tail(15).max() - Ll[s].tail(15).min()) / Hh[s].tail(15).max() * 100,
+                         dry=V[s].tail(10).mean() / V[s].tail(50).mean()))
     df = pd.DataFrame(rows)
-    for k in ("revQ", "revY", "epsQ", "epsY", "epsA", "roe", "instChg", "ath", "niQ", "niPrev", "niAgo", "revCagr", "de", "opm", "insiders", "inst"):
+    for k in ("revQ", "revY", "epsQ", "epsY", "epsA", "roe", "instChg", "ath", "niQ", "niPrev", "niAgo", "revCagr", "de", "opm", "insiders", "inst", "athAge"):
         df[k] = df[k].astype(float) if k in df else np.nan
     for k in ("athProfit", "turnaround", "qPos", "aPos", "fcf", "qN", "qP", "aN", "aP"):
         df[k] = 0
@@ -417,14 +464,14 @@ def main():
         fp = f"{CACHE}/fund.json"; fc = json.load(open(fp)) if os.path.exists(fp) else {}
         for n, s in enumerate(cand.sym, 1):
             e = fc.get(s)
-            if not e or time.time() - e["t"] > 7 * 86400 or "turnaround" not in e["v"] or e["v"].get("ver") != 4:
+            if not e or time.time() - e["t"] > 7 * 86400 or "turnaround" not in e["v"] or e["v"].get("ver") != 5:
                 e = {"t": time.time(), "v": fundamentals(s)}; fc[s] = e; time.sleep(0.6)
             v = e["v"]; m = df.sym == s
             for k in ("revQ", "revY", "epsQ", "epsY", "epsA", "roe", "niQ", "niPrev", "niAgo"):
                 df.loc[m, k] = float(v.get(k, 0) or 0) if k not in ("niQ", "niPrev", "niAgo") else float(v.get(k, np.nan))
             for k in ("athProfit", "turnaround", "qPos", "aPos", "fcf", "qN", "qP", "aN", "aP"):
                 df.loc[m, k] = int(v.get(k, 0))
-            for k in ("revCagr", "de", "opm", "insiders", "inst"):
+            for k in ("revCagr", "de", "opm", "insiders", "inst", "athAge"):
                 x = v.get(k)
                 df.loc[m, k] = float(x) if x is not None else np.nan
             for k in ("industry", "name"):
@@ -457,7 +504,10 @@ def main():
               f"{int((g0.revCagr >= a.gem_cagr).sum())}, roe>={a.gem_roe:g} {int((g0.roe >= a.gem_roe).sum())}, "
               f"debt ok {int(((g0.de <= a.gem_de) | g0.de.isna()).sum())}, op margin>0 {int((g0.opm > 0).sum())}")
         print(f"Gems: {len(gm)} stocks ({int((gm.gtier == 1).sum())} strict, {int(gm.ready.sum())} READY)")
-        report(w, os.path.join(a.outdir, "weekly_report.html"), mkt_up, last, a, fnote, gm)
+        bk = breakouts(df, a, mkt_up)
+        bk.to_csv(os.path.join(a.outdir, "ath_breakouts.csv"), index=False)
+        print(f"ATH breakouts: {len(bk)} stocks ({int(bk.multi.sum())} multi-year)")
+        report(w, os.path.join(a.outdir, "weekly_report.html"), mkt_up, last, a, fnote, gm, bk)
         print(f"Weekly list: {len(w)} stocks ({int(w.ready.sum())} READY); {fnote}")
     else:
         print("Skipped fundamentals: no weekly list; growth/ROE are 0 in the CSV.")
