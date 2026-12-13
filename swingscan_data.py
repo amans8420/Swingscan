@@ -159,7 +159,7 @@ def fundamentals(sym):
     nan = float("nan")
     out = dict(revQ=0.0, revY=0.0, epsQ=0.0, epsY=0.0, epsA=0.0, roe=0.0, ath=nan, niQ=nan, niPrev=nan, niAgo=nan,
                athProfit=0, turnaround=0, industry="", sector="", name="", qPos=0, aPos=0, qN=0, qP=0, aN=0, aP=0, athAge=nan, revCagr=nan, de=nan, opm=nan,
-               insiders=nan, inst=nan, fcf=0, ver=5)
+               insiders=nan, inst=nan, fcf=0, ver=6)
     try:
         t = yf.Ticker(sym + ".NS")
         q = t.quarterly_income_stmt
@@ -192,9 +192,10 @@ def fundamentals(sym):
                 an = a.loc[arow].dropna()
                 out["aPos"] = int(len(an) >= 3 and (an > 0).all())
                 out["aN"], out["aP"] = int(len(an)), int((an > 0).sum())
-            if "Total Revenue" in a.index:
-                rv = a.loc["Total Revenue"].dropna()
-                if len(rv) >= 3 and rv.iloc[-1] > 0 and rv.iloc[0] > 0:
+            rrow = next((r for r in ("Total Revenue", "Operating Revenue", "Revenue") if r in a.index), None)
+            if rrow:
+                rv = a.loc[rrow].dropna()
+                if len(rv) >= 2 and rv.iloc[-1] > 0 and rv.iloc[0] > 0:
                     out["revCagr"] = round(float((rv.iloc[0] / rv.iloc[-1]) ** (1 / (len(rv) - 1)) - 1) * 100, 1)
         info = t.info or {}
         for k, ik in (("revY", "revenueGrowth"), ("epsY", "earningsQuarterlyGrowth")):  # fallback when Yahoo lacks 5 quarters
@@ -266,23 +267,33 @@ def gems(df, a, mkt_up):
 
 
 def breakouts(df, a, mkt_up):
-    """Near all-time high, full Trend Template, improving profit and EPS. MULTI-YEAR = previous ATH is old."""
+    """Near all-time high with a strong trend and improving profit and EPS. B1 = every rule, B2 = relaxed."""
     d = _trend(df, a, mkt_up)
     d["multi"] = (d.athAge >= a.multi_years * 365).astype(int)
-    tech = (d.mm == 8) & (d.dath <= a.ath_zone) & (d.rsN > 0) & (d.rsS > 0)
+    z = d.dath <= a.ath_zone
     liq = (d.vol5 >= a.min_vol) & (d.deliv5 >= 40)
-    fund = (d.niQ > 0) & (d.niQ > d.niPrev) & ((d.niQ > d.niAgo) | d.niAgo.isna()) & (d.epsQ > 0) & (d.epsY > 0)
-    print(f"  ATH funnel: within {a.ath_zone:g}% of ATH {int((d.dath <= a.ath_zone).sum())}, + Trend Template 8/8 {int(tech.sum())}, "
-          f"+ liquid {int((tech & liq).sum())}, + profit and EPS improving {int((tech & liq & fund).sum())}")
-    d = d[tech & liq & fund].copy()
+    tech1 = z & (d.mm == 8) & (d.rsN > 0) & (d.rsS > 0)
+    tech2 = z & (d.mm >= 7) & (d.rsN > 0)
+    f1 = (d.niQ > 0) & (d.niQ > d.niPrev) & ((d.niQ > d.niAgo) | d.niAgo.isna()) & (d.epsQ > 0) & (d.epsY > 0)
+    f2 = (d.niQ > 0) & ((d.niQ > d.niPrev) | (d.niQ > d.niAgo)) & ((d.epsY > 0) | (d.epsQ > 0))
+    x = d[tech1 & liq]
+    print(f"  ATH funnel: within {a.ath_zone:g}% of ATH {int(z.sum())}, + Trend Template 8/8 {int(tech1.sum())}, + liquid {int((tech1 & liq).sum())}, "
+          f"+ profit and EPS improving {int((tech1 & liq & f1).sum())}; relaxed (7/8 rules, looser earnings) {int((tech2 & liq & f2).sum())}")
+    print(f"  Earnings checks on the {len(x)} liquid 8/8 stocks: profit>0 {int((x.niQ > 0).sum())}, profit>previous quarter {int((x.niQ > x.niPrev).sum())}, "
+          f"profit>year-ago {int((x.niQ > x.niAgo).sum())}, previous-quarter known {int(x.niPrev.notna().sum())}, year-ago known {int(x.niAgo.notna().sum())}, "
+          f"EPS QoQ>0 {int((x.epsQ > 0).sum())}, EPS YoY>0 {int((x.epsY > 0).sum())}")
+    t1 = tech1 & liq & f1
+    t2 = tech2 & liq & f2 & ~t1
+    d["btier"] = np.where(t1, 1, np.where(t2, 2, 0))
+    d = d[d.btier > 0].copy()
     d["trigger"] = d.ath.round(2); d["stop"] = (d.ath * (1 - a.stop / 100)).round(2)
     d["score"] = ((d.dath <= 3) * 15 + ((d.dath > 3) & (d.dath <= 6)) * 10 + (d.dath > 6) * 5
                   + (d.tight <= 6) * 10 + ((d.tight > 6) & (d.tight <= 9)) * 5 + (d.dry <= 0.9) * 5 + (d.volx >= 1.5) * 5
                   + (d.pattern != "None") * 8 + (d.rsr >= 90) * 10 + ((d.rsr >= 80) & (d.rsr < 90)) * 6
                   + (d.epsY >= 50) * 8 + ((d.epsY >= 25) & (d.epsY < 50)) * 5 + (d.niQ >= 1.2 * d.niPrev) * 5
                   + (d.turnaround == 1) * 4 + (d.athProfit == 1) * 4 + d.multi * 15 + (d.athAge >= 3 * 365) * 5
-                  + int(mkt_up) * 5).clip(upper=100)
-    return d.sort_values(["multi", "score"], ascending=False)
+                  + (d.btier == 1) * 5 + int(mkt_up) * 5).clip(upper=100)
+    return d.sort_values(["btier", "multi", "score"], ascending=[True, False, False])
 
 
 def weekly(df, a, mkt_up):
@@ -321,7 +332,7 @@ def report(w, path, mkt_up, last, a, fnote="", g=None, b=None):
         brows = ""
         for r in b.itertuples():
             pat = "" if r.pattern == "None" else r.pattern
-            fl = " ".join(f for f, ok in (("MULTI-YEAR", r.multi), (pat, bool(pat)), ("READY", r.ready)) if ok)
+            fl = " ".join(f for f, ok in (("B1", r.btier == 1), ("B2", r.btier == 2), ("MULTI-YEAR", r.multi), (pat, bool(pat)), ("READY", r.ready)) if ok)
             yrs = "n/a" if r.athAge != r.athAge else f"{r.athAge / 365:.1f}"
             brows += (f"<tr><td><b>{e(r.sym)}</b><br><span class=mu>{e(str(r.name))[:28]}</span></td><td>{e(CAP_NAME.get(r.mcap, ''))}</td>"
                       f"<td>{r.score:.0f}</td><td>{e(fl)}</td><td>{r.ltp}</td><td>{r.dath:.1f}</td><td>{yrs}</td><td>{r.trigger}</td><td>{r.stop}</td>"
@@ -329,7 +340,7 @@ def report(w, path, mkt_up, last, a, fnote="", g=None, b=None):
                       f"<td>{r.tight:.1f}</td><td>{r.dry:.2f}</td><td class=l>{e(r.theme)}</td></tr>")
         btable = (f"<h3>All-time-high breakout watchlist ({len(b)})</h3><div class=mu>Within {a.ath_zone:g}% of the all-time high, all 8 Trend Template rules, "
                   f"relative strength above 0 versus Nifty 500 and sector, latest quarter profit above the previous quarter and the year-ago quarter, EPS up "
-                  f"quarter on quarter and year on year. MULTI-YEAR means the previous all-time high is at least {a.multi_years:g} years old. "
+                  f"quarter on quarter and year on year. B1 meets every rule; B2 is relaxed (7 of 8 Trend Template rules, profit above the previous or the year-ago quarter, EPS up on either measure). MULTI-YEAR means the previous all-time high is at least {a.multi_years:g} years old. "
                   f"Score ranks breakout readiness (closeness, tight range, volume dry-up, pattern, strength, earnings); it is not a probability. "
                   f"Buy only on a breakout above the all-time high with volume 1.5x average or more.</div>"
                   f"<div class=w><table><tr>{bth}</tr>{brows}</table></div>")
@@ -464,7 +475,7 @@ def main():
         fp = f"{CACHE}/fund.json"; fc = json.load(open(fp)) if os.path.exists(fp) else {}
         for n, s in enumerate(cand.sym, 1):
             e = fc.get(s)
-            if not e or time.time() - e["t"] > 7 * 86400 or "turnaround" not in e["v"] or e["v"].get("ver") != 5:
+            if not e or time.time() - e["t"] > 7 * 86400 or "turnaround" not in e["v"] or e["v"].get("ver") != 6:
                 e = {"t": time.time(), "v": fundamentals(s)}; fc[s] = e; time.sleep(0.6)
             v = e["v"]; m = df.sym == s
             for k in ("revQ", "revY", "epsQ", "epsY", "epsA", "roe", "niQ", "niPrev", "niAgo"):
