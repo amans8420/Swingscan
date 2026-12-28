@@ -378,37 +378,44 @@ Enter only on a breakout with volume at least 1.5x average, and only if the mark
 
 
 def high52(P, a):
-    """Stocks that made a fresh 52-week high today, filtered by volume, delivery % and market cap (market cap from Yahoo)."""
+    """Fresh 52-week highs. Strict list: volume, delivery and market cap filters. Near misses: looser volume and delivery.
+    ETFs and funds are removed. Market cap comes from Yahoo Finance."""
     Hh = P.pivot(index="date", columns="SYMBOL", values="HIGH_PRICE"); V = P.pivot(index="date", columns="SYMBOL", values="TTL_TRD_QNTY")
     last = Hh.index[-1]; prior = Hh.iloc[-251:-1]
     d = P[P["date"] == last].set_index("SYMBOL").copy()
     d["prior_high"] = prior.max().reindex(d.index); d["nhist"] = prior.notna().sum().reindex(d.index)
     d["avgvol20"] = V.iloc[-21:-1].mean().reindex(d.index)
-    n_new = int(((d.nhist >= 200) & (d.HIGH_PRICE >= d.prior_high)).sum())
     d = d[(d.nhist >= 200) & (d.HIGH_PRICE >= d.prior_high)]
-    d = d[(d.TTL_TRD_QNTY > a.h_vol) & (d.DELIV_PER > a.h_deliv)].copy()
-    print(f"  Fresh 52-week highs today: {n_new}; with volume > {a.h_vol:,} and delivery > {a.h_deliv:g}%: {len(d)}")
+    n_new = len(d)
+    d = d[~d.index.str.contains("BEES|ETF|LIQUID|GOLD|SILVER", regex=True)]
+    d = d[(d.TTL_TRD_QNTY > a.h_vol2) & (d.DELIV_PER > a.h_deliv2)].copy()
+    d["strict"] = (d.TTL_TRD_QNTY > a.h_vol) & (d.DELIV_PER > a.h_deliv)
+    print(f"  Fresh 52-week highs today: {n_new}; with volume > {a.h_vol2:,} and delivery > {a.h_deliv2:g}%: {len(d)}; strict: {int(d.strict.sum())}")
     d["chg"] = (d.CLOSE_PRICE / d.PREV_CLOSE - 1) * 100; d["volx"] = d.TTL_TRD_QNTY / d.avgvol20
     d["turn_cr"] = d.TURNOVER_LACS / 100; d["from_high"] = (d.HIGH_PRICE - d.CLOSE_PRICE) / d.HIGH_PRICE * 100
-    d["mcap_cr"] = np.nan; d["name"] = ""
+    d["mcap_cr"] = np.nan; d["name"] = ""; d["qtype"] = ""
     try:
         import yfinance as yf
-        for i, sym in enumerate(d.index, 1):
+        for sym in d.index:
             try:
                 info = yf.Ticker(sym + ".NS").info or {}
                 mc = info.get("marketCap")
                 d.loc[sym, "mcap_cr"] = float(mc) / 1e7 if mc else np.nan
                 d.loc[sym, "name"] = str(info.get("longName") or info.get("shortName") or "")
+                d.loc[sym, "qtype"] = str(info.get("quoteType") or "")
             except Exception as e:
                 print(f"  market cap lookup failed for {sym}: {type(e).__name__}")
             time.sleep(0.4)
     except ImportError:
         print("  yfinance not installed: market cap filter skipped")
-    ok = d[d.mcap_cr >= a.h_mcap].sort_values("turn_cr", ascending=False)
-    unk = d[d.mcap_cr.isna()].sort_values("turn_cr", ascending=False)
+    d = d[~d.qtype.isin(["ETF", "MUTUALFUND", "INDEX"])]
+    ok = d[d.strict & (d.mcap_cr >= a.h_mcap)].sort_values("turn_cr", ascending=False)
+    near = d[~d.strict & (d.mcap_cr >= a.h_mcap)].sort_values("turn_cr", ascending=False)
+    unk = d[d.strict & d.mcap_cr.isna()].sort_values("turn_cr", ascending=False)
     cols = ["name", "CLOSE_PRICE", "chg", "HIGH_PRICE", "prior_high", "TTL_TRD_QNTY", "volx", "DELIV_PER", "turn_cr", "mcap_cr", "from_high"]
     os.makedirs(os.path.join(a.outdir, "history"), exist_ok=True)
     ok[cols].round(2).to_csv(os.path.join(a.outdir, "high52_today.csv"))
+    near[cols].round(2).to_csv(os.path.join(a.outdir, "high52_near.csv"))
     ok[cols].round(2).to_csv(os.path.join(a.outdir, "history", f"high52_{last:%Y%m%d}.csv"))
     e = html.escape
 
@@ -422,20 +429,22 @@ def high52(P, a):
         return out
     th = "".join(f"<th>{h}</th>" for h in ["Stock", "Close", "Chg %", "Day high (new 52W high)", "Previous 52W high", "Volume", "Vol vs 20d avg",
                                            "Delivery %", "Turnover (\u20b9Cr)", "Mkt cap (\u20b9Cr)", "Close below day high %"])
-    unk_html = (f"<h3>Market cap not found ({len(unk)})</h3><div class=mu>These pass the other filters; check market cap yourself.</div>"
-                f"<div class=w><table><tr>{th}</tr>{rows(unk)}</table></div>") if len(unk) else ""
+    def block(title, note, df):
+        return f"<h3>{title} ({len(df)})</h3><div class=mu>{note}</div><div class=w><table><tr>{th}</tr>{rows(df)}</table></div>"
     page = f"""<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>NSE 52-week high list</title><style>body{{font:14px system-ui,sans-serif;margin:10px;background:#f6f7f9;color:#12161c}}.w{{overflow-x:auto}}
 table{{border-collapse:collapse;font-size:12px;white-space:nowrap}}th,td{{padding:5px 7px;border-bottom:1px solid #dfe3e8;text-align:right}}
 td:first-child,th:first-child{{text-align:left}}.mu{{color:#5d6673;font-size:11px}}.up{{color:#0a7d3e}}.dn{{color:#c0262d}}
 @media(prefers-color-scheme:dark){{body{{background:#07090d;color:#e8ecf1}}th,td{{border-color:#222b36}}.up{{color:#3ddc84}}.dn{{color:#ff6b6b}}}}</style></head><body>
-<h2>NSE 52-week high stocks</h2><div class=mu>Session {last:%d %b %Y} | {len(ok)} stocks | filters: volume above {a.h_vol:,}, delivery above {a.h_deliv:g}%, market cap above \u20b9{a.h_mcap:g} Cr |
-fresh 52-week highs on NSE today (all filters off): {n_new}</div>
+<h2>NSE 52-week high stocks</h2><div class=mu>Session {last:%d %b %Y} | fresh 52-week highs on NSE today (before any filter): {n_new}. ETFs and funds are removed.</div>
 <div class=mu>A fresh 52-week high means today's high is at or above the highest high of the previous 250 sessions (NSE bhavcopy, prices not adjusted for splits or bonuses).
 Market cap comes from Yahoo Finance. Education only, not advice: check the chart and news before trading.</div>
-<div class=w><table><tr>{th}</tr>{rows(ok)}</table></div>{unk_html}</body></html>"""
+{block("Strict list", f"Volume above {a.h_vol:,}, delivery above {a.h_deliv:g}%, market cap above \u20b9{a.h_mcap:g} Cr.", ok)}
+{block("Near misses", f"Market cap above \u20b9{a.h_mcap:g} Cr, volume above {a.h_vol2:,} and delivery above {a.h_deliv2:g}%, but below the strict limits.", near)}
+{block("Market cap not found", "Pass the strict volume and delivery filters; check market cap yourself.", unk) if len(unk) else ""}
+</body></html>"""
     open(os.path.join(a.outdir, "high52.html"), "w", encoding="utf-8").write(page)
-    print(f"52-week high list: {len(ok)} stocks ({len(unk)} with market cap not found) -> high52.html, high52_today.csv")
+    print(f"52-week high list: {len(ok)} strict, {len(near)} near misses, {len(unk)} with market cap not found -> high52.html")
 
 
 def main():
@@ -453,6 +462,8 @@ def main():
     ap.add_argument("--highs-only", action="store_true", help="daily mode: only the 52-week high list (fast)")
     ap.add_argument("--h-vol", type=int, default=500000, help="highs: minimum day volume")
     ap.add_argument("--h-deliv", type=float, default=50, help="highs: minimum delivery %%")
+    ap.add_argument("--h-vol2", type=int, default=250000, help="highs: near-miss minimum day volume")
+    ap.add_argument("--h-deliv2", type=float, default=40, help="highs: near-miss minimum delivery %%")
     ap.add_argument("--h-mcap", type=float, default=500, help="highs: minimum market cap in crore rupees")
     ap.add_argument("--ath-zone", type=float, default=10, help="breakouts: max %% below all-time high")
     ap.add_argument("--multi-years", type=float, default=1.5, help="breakouts: previous ATH must be at least this many years old")
