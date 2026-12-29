@@ -1,3 +1,4 @@
 SYMBOL,name,CLOSE_PRICE,chg,HIGH_PRICE,prior_high,TTL_TRD_QNTY,volx,DELIV_PER,turn_cr,mcap_cr,from_high
-STARHEALTH,Star Health and Allied Insurance Company Limited,648.7,1.4,654.0,646.0,589615,1.07,47.69,38.09,38169.74,0.81
-AKUMS,Akums Drugs and Pharmaceuticals Limited,934.65,-2.72,969.5,967.95,264176,0.56,49.97,24.98,14309.68,3.59
+DIVISLAB,Divi's Laboratories Limited,13253.0,2.31,13280.0,13040.0,811906,1.61,44.05,1069.07,351825.51,0.2
+AKUMS,Akums Drugs and Pharmaceuticals Limited,956.9,2.38,976.7,969.5,388338,0.82,44.58,37.3,14650.34,2.03
+MINDACORP,Minda Corporation Limited,816.6,-0.43,839.8,835.1,278435,0.34,43.19,22.88,19844.27,2.76

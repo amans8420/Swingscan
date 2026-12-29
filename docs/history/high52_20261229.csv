@@ -1,0 +1,4 @@
+SYMBOL,name,CLOSE_PRICE,chg,HIGH_PRICE,prior_high,TTL_TRD_QNTY,volx,DELIV_PER,turn_cr,mcap_cr,from_high
+SAILIFE,Sai Life Sciences Limited,2240.0,0.99,2264.0,2258.0,556029,0.65,52.32,124.41,47618.76,1.06
+INDGN,Indegene Limited,724.3,1.86,732.8,726.5,613587,1.2,51.86,44.59,17447.45,1.16
+STARHEALTH,Star Health and Allied Insurance Company Limited,649.9,0.18,656.0,654.0,648342,1.15,63.74,42.14,38240.35,0.93
